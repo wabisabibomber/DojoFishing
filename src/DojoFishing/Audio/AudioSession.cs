@@ -1,9 +1,11 @@
 using System.Diagnostics;
-using System.Threading.Channels;
 using DojoFishing.Automation;
 using DojoFishing.Detection;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
+using System.Runtime.CompilerServices;
+
+[assembly: InternalsVisibleTo("Checks")]
 
 namespace DojoFishing.Audio;
 
@@ -14,8 +16,7 @@ public sealed class AudioSession : IAsyncDisposable
     private readonly SpectralDetector detector;
     private readonly DetectionGate gate;
     private readonly SequenceRunner sequence;
-    private sealed record Packet(float[] Samples, bool Gap, double CapturedSeconds, double SilenceMs);
-    private readonly Channel<Packet> packets = Channel.CreateBounded<Packet>(32);
+    private readonly LatestAudioQueue packets = new();
     private readonly CancellationTokenSource cancellation = new();
     private WasapiRecorder? recorder;
     private Task? worker;
@@ -27,16 +28,17 @@ public sealed class AudioSession : IAsyncDisposable
     public bool Busy => sequence.Busy;
     public bool Armed => gate.Armed;
     public double QueueDelayMs { get; private set; }
+    public long QueueRecoveries => packets.Recoveries;
     public event Action<string>? Log;
     public event Action<string>? Faulted;
 
-    public AudioSession(Settings settings, SoundTemplate template, int targetPid, Func<bool>? foreground = null)
+    public AudioSession(Settings settings, SoundTemplate template, int targetPid, Func<bool>? foreground = null, Func<bool>? targetAlive = null)
     {
         this.settings = settings;
         this.targetPid = targetPid;
         detector = new(template);
         gate = new(settings);
-        sequence = new(targetPid, message => Log?.Invoke(message), foreground: foreground);
+        sequence = SequenceRunner.Create(settings, targetPid, message => Log?.Invoke(message), foreground, targetAlive);
         sequence.Completed += () => Interlocked.Exchange(ref reset, 1);
     }
 
@@ -52,8 +54,7 @@ public sealed class AudioSession : IAsyncDisposable
             throw;
         }
         token.ThrowIfCancellationRequested();
-        sourceRate = recorder.WaveFormat.SampleRate;
-        worker = Task.Run(ProcessAsync);
+        StartAnalysis(recorder.WaveFormat.SampleRate);
         recorder.DataAvailable += OnData;
         recorder.RecordingStopped += (_, e) => { if (!stopping) Fail(e.Exception?.Message ?? "音声キャプチャが終了しました。"); };
         recorder.StartRecording();
@@ -73,10 +74,18 @@ public sealed class AudioSession : IAsyncDisposable
             double silenceMs = previousEndSeconds > 0 ? Math.Max(0, (stamp - previousEndSeconds) * 1000) : 0;
             if (silenceMs > 50) gap = true;
             previousEndSeconds = stamp + mono.Length / (double)sourceRate;
-            if (!packets.Writer.TryWrite(new(mono, gap, stamp, silenceMs)))
-                Fail("解析キューが満杯になりました。古い音声でクリックしないよう停止します。");
+            AcceptAudio(new(mono, gap, stamp, silenceMs));
         }
         catch (Exception ex) { Fail(ex.Message); }
+    }
+
+    // Capture and processing remain separate so synthetic input can exercise the actual live pipeline.
+    internal void AcceptAudio(AudioPacket packet) => packets.Enqueue(packet);
+    internal void StartAnalysis(int sampleRate)
+    {
+        if (worker != null) throw new InvalidOperationException("音声解析は既に開始されています。");
+        sourceRate = sampleRate;
+        worker = Task.Run(ProcessAsync);
     }
 
     private async Task ProcessAsync()
@@ -84,11 +93,26 @@ public sealed class AudioSession : IAsyncDisposable
         try
         {
             var converter = new SampleConverter(sourceRate);
-            await foreach (var packet in packets.Reader.ReadAllAsync(cancellation.Token))
+            long generation = 0;
+            while (true)
             {
+                var queued = await packets.ReadAsync(cancellation.Token);
+                var packet = queued.Packet;
                 cancellation.Token.ThrowIfCancellationRequested();
                 QueueDelayMs = Math.Max(0, (Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency - packet.CapturedSeconds) * 1000);
-                if (QueueDelayMs > 250) { Fail($"キャプチャ音声が{QueueDelayMs:F0}ms遅延したため停止します。"); break; }
+                if (QueueDelayMs > 250)
+                {
+                    packets.RecoverDelayed(queued, Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency, .250);
+                    continue;
+                }
+                if (!packets.IfCurrent(queued.Generation, () => { })) continue;
+                if (generation != queued.Generation)
+                {
+                    generation = queued.Generation;
+                    detector.Reset(); converter.Reset(); gate.RequireRelease();
+                    Latest = new(Latest.AudioSeconds, 0, -120, 0);
+                    Log?.Invoke("音声キューを復旧: 古い音声と照合履歴を破棄し、最新の音声から監視を再開しました。");
+                }
                 if (Interlocked.Exchange(ref reset, 0) != 0) { detector.Reset(); gate.RequireRelease(); }
                 if (packet.Gap)
                 {
@@ -100,14 +124,18 @@ public sealed class AudioSession : IAsyncDisposable
                 foreach (var analysis in detector.Push(converter.Convert(packet.Samples)))
                 {
                     cancellation.Token.ThrowIfCancellationRequested();
-                    Latest = analysis;
-                    bool detected = gate.Update(analysis.Score, analysis.Db, sequence.Busy);
-                    if (detected)
+                    bool detected = false;
+                    if (!packets.IfCurrent(queued.Generation, () =>
                     {
-                        Detections++;
-                        Log?.Invoke($"検出 #{Detections}: {analysis.AudioSeconds:F3}s / score={analysis.Score:F3}");
-                        sequence.TryStart([new LeftClickStep(), new DelayStep(settings.IntervalMs), new LeftClickStep()]);
-                    }
+                        Latest = analysis;
+                        if (gate.Update(analysis.Score, analysis.Db, sequence.Busy))
+                        {
+                            Detections++;
+                            detected = true;
+                            sequence.TryStart([new ActivateStep(), new DelayStep(settings.IntervalMs), new ActivateStep()]);
+                        }
+                    })) break;
+                    if (detected) Log?.Invoke($"検出 #{Detections}: {analysis.AudioSeconds:F3}s / score={analysis.Score:F3}");
                 }
             }
         }
@@ -138,9 +166,8 @@ public sealed class AudioSession : IAsyncDisposable
         }
         finally
         {
-            packets.Writer.TryComplete();
             try { if (worker != null) await worker; }
-            finally { cancellation.Dispose(); }
+            finally { await sequence.DisposeAsync(); cancellation.Dispose(); }
         }
     }
 }

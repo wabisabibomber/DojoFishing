@@ -16,6 +16,7 @@ namespace DojoFishing;
 
 public partial class MainWindow : Window
 {
+    private sealed record Choice<T>(T Value, string Label);
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(50) };
     private readonly SoundTemplate template = SoundTemplate.LoadEmbedded();
     private AudioSession? session;
@@ -35,6 +36,7 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        ModeSelector.ItemsSource = new[] { new Choice<OperationMode>(OperationMode.Osc, "OSC"), new Choice<OperationMode>(OperationMode.MouseClick, "マウスクリック") };
         SourceInitialized += (_, _) =>
         {
             source = HwndSource.FromHwnd(new WindowInteropHelper(this).Handle);
@@ -76,7 +78,10 @@ public partial class MainWindow : Window
             ProcessFilter = ProcessFilter.Text,
             Threshold = Threshold.Value,
             IntervalMs = int.Parse(Interval.Text, CultureInfo.CurrentCulture),
-            Hotkey = Hotkey.Text.Trim()
+            Hotkey = Hotkey.Text.Trim(),
+            OperationMode = ModeSelector.SelectedValue is OperationMode mode ? mode : OperationMode.Osc,
+            OscEndpoint = OscEndpoint.Text.Trim(),
+            HoldMs = int.Parse(Hold.Text, CultureInfo.CurrentCulture)
         };
         value.Validate();
         NativeInput.ParseHotkey(value.Hotkey);
@@ -90,6 +95,10 @@ public partial class MainWindow : Window
         Threshold.Value = value.Threshold;
         Interval.Text = value.IntervalMs.ToString(CultureInfo.CurrentCulture);
         Hotkey.Text = value.Hotkey;
+        ModeSelector.SelectedValue = value.OperationMode;
+        OscEndpoint.Text = value.OscEndpoint;
+        Hold.Text = value.HoldMs.ToString(CultureInfo.CurrentCulture);
+        UpdateOperationControls();
     }
 
     private void RefreshChoices(bool selectSingleMatch = false)
@@ -132,6 +141,18 @@ public partial class MainWindow : Window
     private void SettingKeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Enter) { CommitSettings(); e.Handled = true; }
+    }
+
+    private void OperationSettingsChanged(object sender, RoutedEventArgs e)
+    {
+        if (!settingsReady) return;
+        UpdateOperationControls();
+        CommitSettings();
+    }
+
+    private void UpdateOperationControls()
+    {
+        if (OscConfiguration != null) OscConfiguration.IsEnabled = ModeSelector.SelectedValue is not OperationMode.MouseClick;
     }
 
     private bool RegisterStopKey(string text)
@@ -177,8 +198,9 @@ public partial class MainWindow : Window
             StateText.Text = "開始中…";
             ScoreText.Text = "0.000"; CountText.Text = "0"; LevelBar.Value = -100;
             Plot.Clear(); Plot.Threshold = value.Threshold; lastPlotted = -1;
+            AddLog(value.OperationMode == OperationMode.Osc ? $"OSC監視: UseRight → {value.OscEndpoint}" : "クリック監視");
             session = new AudioSession(value, template, target.Id,
-                () => target.IsAlive() && NativeInput.IsTargetForeground(target.Id));
+                () => NativeInput.IsTargetForeground(target.Id), target.IsAlive);
             var current = session;
             current.Log += AddLog;
             current.Faulted += message => Dispatcher.BeginInvoke(async () =>
@@ -236,7 +258,10 @@ public partial class MainWindow : Window
     {
         timer.Stop();
         var current = session; session = null;
-        try { if (current != null) { await current.DisposeAsync(); AddLog("監視停止。"); } }
+        try
+        {
+            if (current != null) { await current.DisposeAsync(); AddLog("監視停止。"); }
+        }
         catch (Exception ex) { Error(ex); }
         finally { StateText.Text = "停止"; stopping = false; SetRunning(false); }
     }

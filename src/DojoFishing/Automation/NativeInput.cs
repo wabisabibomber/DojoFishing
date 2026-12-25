@@ -23,15 +23,14 @@ public static class NativeInput
         public uint Size, Usage, Pid; public UIntPtr Heap; public uint Module, Threads, Parent; public int Priority;
         public uint Flags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name;
     }
-    public static void Click()
+    public static void LeftButtonDown() => SendMouseButton(2);
+    public static void LeftButtonUp() => SendMouseButton(4);
+
+    private static void SendMouseButton(uint flags)
     {
-        var inputs = new[] {
-            new Input { Type = 0, Value = new InputUnion { Mouse = new MouseInput { Flags = 2 } } },
-            new Input { Type = 0, Value = new InputUnion { Mouse = new MouseInput { Flags = 4 } } }
-        };
-        uint sent = SendInput(2, inputs, Marshal.SizeOf<Input>());
-        if (sent == 1) SendInput(1, [inputs[1]], Marshal.SizeOf<Input>());
-        if (sent != 2) throw new Win32Exception(Marshal.GetLastWin32Error(), "クリック送信に失敗しました。対象アプリの権限も確認してください。");
+        var input = new Input { Type = 0, Value = new InputUnion { Mouse = new MouseInput { Flags = flags } } };
+        if (SendInput(1, [input], Marshal.SizeOf<Input>()) != 1)
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "マウス入力の送信に失敗しました。対象アプリの権限も確認してください。");
     }
     public static bool IsTargetForeground(int target)
     {

@@ -13,7 +13,7 @@ public partial class App : Application
     {
 #if CUSTOM_APP_ICON
         Resources["ApplicationIcon"] = System.Windows.Media.Imaging.BitmapFrame.Create(
-            new Uri("pack://application:,,,/Assets/app.ico", UriKind.Absolute));
+            new Uri("pack://application:,,,/DojoFishing;component/Assets/app.ico", UriKind.Absolute));
 #endif
         base.OnStartup(e);
     }

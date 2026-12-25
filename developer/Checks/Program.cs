@@ -53,6 +53,10 @@ Check(migrated.Threshold == .64 && migrated.IntervalMs == 1900 && Settings.Load(
 var afterMigration = migrated with { Threshold = .65 };
 afterMigration.Save(migrationJson);
 Check(Settings.LoadCurrent(migrationDirectory) == afterMigration, "subsequent startup automatically loads updated JSON");
+File.WriteAllText(jsonPath, """{"OscPort":9012,"OscHoldMs":50,"OscRequireForeground":true,"OscOperation":"GrabLeft"}""");
+var oscMigration = Settings.Load(jsonPath);
+Check(oscMigration.OscEndpoint == "127.0.0.1:9012" && oscMigration.HoldMs == 50 && oscMigration.OperationMode == OperationMode.Osc,
+    "trial OSC settings migrate endpoint/hold while removed action/focus options are ignored");
 Check(ProcessChoice.Matches("VRChat.exe", "VRChat.exe", ""), "exe suffix search");
 Check(ProcessChoice.Matches(" vrCHAT ", "VRChat.exe", ""), "case-insensitive partial search / whitespace");
 Check(ProcessChoice.Matches("world", "VRChat.exe", "My World"), "window title search");
@@ -99,25 +103,30 @@ Check(gateHold.Armed, "200ms below derived release threshold rearms");
 
 int clicks = 0;
 var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-var sequence = new SequenceRunner(1, _ => { }, () => { Interlocked.Increment(ref clicks); first.TrySetResult(); }, () => true);
-Check(sequence.TryStart([new LeftClickStep(), new DelayStep(200), new LeftClickStep()]), "sequence starts");
-Check(!sequence.TryStart([new LeftClickStep()]), "duplicate sequence rejected");
+await using var sequence = new SequenceRunner(new MouseOperationOutput(50, () => { Interlocked.Increment(ref clicks); first.TrySetResult(); }, () => { }), _ => { });
+Check(sequence.TryStart([new ActivateStep(), new DelayStep(200), new ActivateStep()]), "sequence starts");
+Check(!sequence.TryStart([new ActivateStep()]), "duplicate sequence rejected");
 await first.Task.WaitAsync(TimeSpan.FromSeconds(2));
 await sequence.StopAsync();
 await Task.Delay(250);
 Check(clicks == 1, "stop cancels second click");
-var focus = new SequenceRunner(1, _ => { }, () => clicks++, () => false);
-focus.TryStart([new LeftClickStep()]);
+await using var focus = new SequenceRunner(new MouseOperationOutput(50, () => clicks++, () => { }), _ => { }, () => throw new InvalidOperationException("not foreground"));
+focus.TryStart([new ActivateStep()]);
 await Task.Delay(100);
 await focus.StopAsync();
 Check(clicks == 1, "foreground guard prevents input");
+await MouseChecks.RunAsync(Check);
+await OscChecks.RunAsync(Check);
+await QueueChecks.RunAsync(template, samples, Check);
+if (args.Contains("--ui")) await UiChecks.RunAsync(Check);
 
 if (args.Contains("--live"))
 {
     string captures = Path.Combine(AppContext.BaseDirectory, "captures");
     string[] before = Directory.Exists(captures) ? Directory.GetFiles(captures).Order().ToArray() : [];
     // Exercise real process capture, but force the foreground guard false: no input can be sent.
-    await using var live = new AudioSession(settings, template, Environment.ProcessId, () => false);
+    await using (var live = new AudioSession(settings with { OperationMode = OperationMode.MouseClick }, template, Environment.ProcessId, () => false))
+    {
     string? fault = null;
     live.Log += Console.WriteLine;
     live.Faulted += x => fault = x;
@@ -132,6 +141,8 @@ if (args.Contains("--live"))
     Check(fault == null && live.Detections == 1, $"process-only capture + whole-file detection: hits={live.Detections}, fault={fault}");
     string[] after = Directory.Exists(captures) ? Directory.GetFiles(captures).Order().ToArray() : [];
     Check(before.SequenceEqual(after), "monitoring creates no CSV or settings snapshots");
+    }
+    await OscChecks.RunAudioAsync(template, sound, Check);
 }
 Console.WriteLine($"Failures: {failures}");
 return failures == 0 ? 0 : 1;

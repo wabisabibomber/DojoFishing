@@ -25,6 +25,6 @@
   </ItemGroup>
 
   <Target Name="ValidateDetectionTemplate" BeforeTargets="PrepareForBuild" Condition="'$(DesignTimeBuild)' != 'true'">
-    <Error Condition="!Exists('$(DetectionTemplatePath)')" Text="検出用の解析データがありません。README.md の「ソースからビルドする」を参照し、developer/TemplateCompiler で自分のWAVから target.bin を生成してください。" />
+    <Error Condition="!Exists('$(DetectionTemplatePath)')" Text="検出用の解析データがありません。developer/README.md の「解析データの生成」を参照し、developer/TemplateCompiler で自分のWAVから target.bin を生成してください。" />
   </Target>
 </Project>

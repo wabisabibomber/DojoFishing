@@ -3,6 +3,8 @@ using System.IO;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Net;
+using DojoFishing.Automation;
 
 namespace DojoFishing;
 
@@ -17,6 +19,20 @@ public sealed record Settings
     [JsonIgnore] public int ReleaseMs => 200;
     [JsonIgnore] public int ConfirmFrames => 2;
     public string Hotkey { get; init; } = "Ctrl+Alt+F10";
+    [JsonConverter(typeof(JsonStringEnumConverter))]
+    public OperationMode OperationMode { get; init; } = OperationMode.Osc;
+    public string OscEndpoint { get; init; } = "127.0.0.1:9000";
+    public int HoldMs { get; init; } = 50;
+
+    public IPEndPoint ParseOscEndpoint()
+    {
+        // Require an explicit port; bracketed IPv6 is also accepted. No DNS lookup on the audio thread.
+        if (string.IsNullOrWhiteSpace(OscEndpoint) ||
+            !(OscEndpoint.Contains('.') || OscEndpoint.StartsWith('[')) ||
+            !IPEndPoint.TryParse(OscEndpoint, out var endpoint) || endpoint.Port is < 1 or > 65535)
+            throw new InvalidDataException("OSCアドレス・ポートは127.0.0.1:9000の形式で指定してください（IPv6は[::1]:9000）。");
+        return endpoint;
+    }
 
     public void Validate()
     {
@@ -25,6 +41,9 @@ public sealed record Settings
             IntervalMs is < 1 or > 600000 || ProcessFilter is null || string.IsNullOrWhiteSpace(Hotkey) ||
             ProcessFilter.Contains('\r') || ProcessFilter.Contains('\n') || Hotkey.Contains('\r') || Hotkey.Contains('\n'))
             throw new InvalidDataException("閾値は0.10～1.00、クリック間隔は1～600000msで指定してください。");
+        if (!Enum.IsDefined(OperationMode) || HoldMs is < 10 or > 2000)
+            throw new InvalidDataException("操作モードが不正か、押下時間が10～2000msの範囲外です。");
+        ParseOscEndpoint();
     }
 
     public static string DefaultPath => Path.Combine(AppContext.BaseDirectory, "settings.json");
@@ -46,8 +65,16 @@ public sealed record Settings
 
     public static Settings Load(string path)
     {
-        var value = JsonSerializer.Deserialize<Settings>(File.ReadAllText(path, Encoding.UTF8))
+        string json = File.ReadAllText(path, Encoding.UTF8);
+        var value = JsonSerializer.Deserialize<Settings>(json)
             ?? throw new InvalidDataException("設定ファイルが空です。");
+        using var document = JsonDocument.Parse(json);
+        var root = document.RootElement;
+        // Migrate the OSC trial settings without bringing back configurable actions/focus policy.
+        if (!root.TryGetProperty(nameof(HoldMs), out _) && root.TryGetProperty("OscHoldMs", out var hold))
+            value = value with { HoldMs = hold.GetInt32() };
+        if (!root.TryGetProperty(nameof(OscEndpoint), out _) && root.TryGetProperty("OscPort", out var port))
+            value = value with { OscEndpoint = $"127.0.0.1:{port.GetInt32()}" };
         value.Validate();
         return value;
     }
